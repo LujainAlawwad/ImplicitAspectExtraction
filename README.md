@@ -31,9 +31,13 @@ the graph is built from and the preprocessing applied before clue matching diffe
 │   ├── 4.ArabicModel_Inference.ipynb
 │   ├── 5.English_KG_Inference_and_Evaluation.ipynb
 │   ├── 6.Arabic_Knowledge_Graph_(CrossLingual_VS_Arabic_KG).ipynb
+│   ├── 7_Llama3_CategoryFinetuning_Test_Sensitivity.ipynb
+│   ├── 7b_Llama3_CategoryFinetuning_Paraphrase_LocalRun.ipynb
+│   ├── 7c_RunAllDatasets.ipynb
+│   ├── 8_Llama3_Category_ParaphraseInference.ipynb
 │   └── A.ParaphrasingModule.ipynb
 ├── py/                       # Plain-text exports of the same notebooks (for reading and diffing)
-├── datasets/                 # Prepared train/test splits (CSV)
+├── datasets/                 # Prepared train/test splits and KG prediction files (CSV)
 ├── Knowledge Graph files/    # Serialized English and Arabic knowledge graphs (JSON)
 └── requirements.txt
 ```
@@ -133,6 +137,28 @@ contents of `datasets/` and `Knowledge Graph files/` there before running:
     └── encoded_kg_minilm.pkl        # embedding cache, regenerated on first run
 ```
 
+Steps 7–8 read from a second folder, `MyDrive/CategoryFinetuning/`, which holds the
+train and test CSVs they use together with the three knowledge-graph prediction files:
+
+```
+/content/drive/MyDrive/CategoryFinetuning/
+├── English_train.csv
+├── Arabic_train.csv
+├── Arabic_test2.csv
+├── test_15.csv
+├── test_16.csv
+├── test_acos.csv
+├── m-absa-english-train.csv
+├── m-absa-arabic-train.csv
+├── m-absa_English_test.csv
+├── m-absa_Arabic_test.csv
+├── composite_predictions_all_datasets.csv
+├── se16_arabic_all_scores.csv
+├── m-absa_arabic_all_scores.csv
+├── 7b_Llama3_CategoryFinetuning_Paraphrase_LocalRun.py    # required by 7c only
+└── results/                                              # created automatically
+```
+
 ---
 
 ## Running order
@@ -146,9 +172,56 @@ contents of `datasets/` and `Knowledge Graph files/` there before running:
 | 4 | `4.ArabicModel_Inference` | Arabic explicit track: as above, with CAMeL-Tools preprocessing (clitic segmentation, orthographic normalization, lemma-base disambiguation). |
 | 5 | `5.English_KG_Inference_and_Evaluation` | English implicit track: clue detection, KG inference, and full evaluation. |
 | 6 | `6.Arabic_Knowledge_Graph_(CrossLingual_VS_Arabic_KG)` | Arabic implicit track, plus the cross-lingual vs. Arabic-native KG comparison. |
+| 7 | `7_Llama3_CategoryFinetuning_Test_Sensitivity` | Aspect-category track: fine-tunes the backbone to generate the `ENTITY#ATTRIBUTE` categories of a sentence, which cover explicit and implicit aspects alike. Training, cached generation, sensitivity analysis and test evaluation run in one pass. Caches to Drive, so a disconnected session resumes where it stopped. One run per dataset. |
+| 7b | `7b_Llama3_CategoryFinetuning_Paraphrase_LocalRun` | Script 7 plus the paraphrase step, writing to Colab's local disk instead of Drive and downloading each run's results as a zip. The adapter is pushed to a private Hugging Face repo immediately after training, so a rerun after a disconnect reuses it instead of retraining. |
+| 7c | `7c_RunAllDatasets` | Unattended runner for 7b over several datasets, each in its own Python process so the GPU memory is released between them. A dataset that fails is logged and the runner moves on. |
+| 8 | `8_Llama3_Category_ParaphraseInference` | Inference only, for a dataset already finished with 7 or 7b. Reuses that run's adapter, split, cached original-sentence generations and dev-selected configuration, and compares the original sentence against paraphrase voting. Nothing is retrained. |
 
 Steps 1–2 are independent of each other. Steps 3–4 require the adapter from
-step 1. Steps 5–6 require the knowledge-graph JSON files.
+step 1. Steps 5–6 require the knowledge-graph JSON files. Steps 7–7c train
+their own adapter and are otherwise self-contained, but their evaluation reads the
+knowledge-graph prediction columns produced by steps 5–6. Step 8 requires a finished
+run of step 7 or 7b for the same dataset.
+
+### Aspect-category track (steps 7–8)
+
+Steps 1–6 extract aspect *terms* and resolve implicit aspects through the knowledge
+graph. Steps 7–8 address the same problem from the other direction: the backbone is
+fine-tuned to emit the `ENTITY#ATTRIBUTE` **categories** of a sentence directly, a
+formulation under which an implicit aspect needs no surface span at all. Both tracks
+are reported, and the knowledge-graph predictions from steps 5–6 are carried into the
+step 7–8 evaluation as a comparison system.
+
+Protocol, enforced in code:
+
+- A 10 % development split is carved out of the **official train split**, grouped by
+  sentence and stratified by row type, with a fixed seed. The test split is never used
+  for training, early stopping, or configuration selection.
+- Decoding is one greedy pass plus *N* sampled passes per sentence. The decoding
+  strategy, number of samples, vote threshold, label-snapping threshold and maximum
+  labels per sentence are chosen on the development split alone, and the chosen
+  configuration is written to `selected_config.json` **before** any test metric is
+  computed.
+- Test evaluation reports attribute-level and strict `ENTITY#ATTRIBUTE` matching on
+  implicit rows, full-sentence aspect category detection on all rows, mixed rows,
+  per-domain results, majority baselines, the knowledge-graph system, and paired
+  bootstrap significance tests.
+
+These scripts read their inputs from a **separate Drive folder**,
+`MyDrive/CategoryFinetuning/`, not from `MyDrive/colab_files/`. Both locations can be
+overridden without editing the notebook, through the `CAT_DATA_DIR` and `CAT_OUT_ROOT`
+environment variables. `DATASET` is the only cell that normally needs editing; it takes
+one of `SE15`, `SE16`, `ACOS`, `MABSA_EN`, `SE16_AR`, `MABSA_AR`.
+
+The knowledge-graph prediction files these scripts read are produced by steps 5 and 6
+and ship in `datasets/`:
+
+| File | Column read | Used for |
+|---|---|---|
+| `composite_predictions_all_datasets.csv` | `kg_preds` | SE15, SE16, ACOS, MABSA_EN (selected by the `dataset` column) |
+| `se16_arabic_all_scores.csv` | `kg_preds_s2` | SE16_AR |
+| `m-absa_arabic_all_scores.csv` | `kg_preds_s2` | MABSA_AR |
+
 
 ---
 
@@ -235,6 +308,53 @@ Test files and `Arabic_train.csv` use:
 `English_train.csv` omits `index` and `paraphrases`. The two `m-absa-*-train.csv`
 files are closer to the upstream M-ABSA release and use a reduced schema
 (`m-absa-english-train.csv` names the text column `text` rather than `sentence`).
+
+### Serialization caveat
+
+The conversion to CSV was done per corpus, so `aspect` and `category` are **not
+serialized uniformly across files**. Three forms occur, and some files mix the
+first two row by row:
+
+| File | `aspect` | `category` |
+|---|---|---|
+| `English_train.csv`, `test_acos.csv` | scalar | scalar |
+| `Arabic_test2.csv`, `test_15.csv`, `m-absa_English_test.csv` | list | list |
+| `test_14.csv`, `test_16.csv`, `Arabic_train.csv`, `m-absa-english-train.csv` | scalar, list when multi-aspect | list |
+| `m-absa-arabic-train.csv`, `m-absa_Arabic_test.csv` | scalar, `" , "`-separated when multi-aspect | same |
+
+The marker for an implicit aspect is `none` in most files, `['null']` in
+`m-absa_English_test.csv`, and repeated (`none , none`) in the Arabic M-ABSA
+files when a sentence carries several implicit aspects.
+
+Normalize on load rather than assuming one form. Note that the split is on
+`" , "` with surrounding spaces, never on a bare comma — a few aspect terms
+contain one as literal text (`club soda, filled with ice, no lime` in
+`English_train.csv`):
+
+```python
+import ast
+
+NULLS = {"none", "null", "nan", ""}
+
+def as_list(value):
+    """Labels from any of the three serializations; [] for an implicit/absent aspect."""
+    s = "" if value is None else str(value).strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            parsed = ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            parsed = [s]
+        items = parsed if isinstance(parsed, list) else [parsed]
+    elif " , " in s:
+        items = s.split(" , ")
+    else:
+        items = [s]
+    return [i for i in (str(x).strip() for x in items) if i.lower() not in NULLS]
+```
+
+`paraphrases` is always a stringified list and parses with `ast.literal_eval`.
 
 ---
 
